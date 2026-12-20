@@ -130,6 +130,40 @@ async def test_confirm_source_deletion_and_restore(
 
 
 @pytest.mark.asyncio
+async def test_unlisted_gallery_serving_a_different_id_preserves_original(
+    sunflower: Sunflower,
+    sample_galleryinfo: Galleryinfo,
+    sample_info: Info,
+    source_index: AsyncMock,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    ctx = sunflower.ctx
+    id = sample_galleryinfo.id
+    source_index.return_value = [id + 1]
+
+    async def get_galleryinfo(requested_id: int):
+        if requested_id == id:
+            return replace(
+                sample_galleryinfo,
+                id=id + 1,
+                title="Replacement",
+                nhentaigalleryid=467613,
+            )
+        return None
+
+    monkeypatch.setattr(
+        ctx.hitomi_la_galleryinfo_repository, "get_galleryinfo", get_galleryinfo
+    )
+    await ctx.mirroring_task.perform_mirroring()
+    await ctx.mirroring_task.perform_mirroring()
+
+    assert await ctx.sa_galleryinfo_repository.get_galleryinfo(id) == sample_galleryinfo
+    assert await ctx.mongodb_repository.get_info(id) == sample_info
+    assert await SADeletionRepository(ctx.sa).get_deleted_galleryinfo_ids() == []
+    assert not ctx.mirroring_task.deletions.pending_ids
+
+
+@pytest.mark.asyncio
 async def test_restore_updated_gallery_on_full_check(
     sunflower: Sunflower,
     sample_galleryinfo: Galleryinfo,

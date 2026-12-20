@@ -1,6 +1,5 @@
 import math
-from asyncio import Lock, as_completed, gather, sleep
-from collections.abc import AsyncIterator
+from asyncio import Lock, as_completed, gather, sleep, to_thread
 from dataclasses import dataclass, replace
 from datetime import datetime
 from time import tzname
@@ -123,7 +122,8 @@ class MirroringTask:
             logger.warning("Invalid source index. Retrying on the next check.")
         return listed
 
-    async def _read_origin(self, ids: tuple[int, ...]) -> AsyncIterator[Galleryinfo]:
+    async def _read_origin(self, ids: tuple[int, ...]) -> list[Galleryinfo]:
+        found: list[Galleryinfo] = []
         read = GetGalleryinfoUseCase(self.hitomi_la).execute
         results = await gather(
             *(self._preprocess(read, id) for id in ids), return_exceptions=True
@@ -141,7 +141,8 @@ class MirroringTask:
             if isinstance(result, BaseException):
                 raise result
             self.deletions.reset(id)
-            yield result
+            found.append(result)
+        return found
 
     def _get_splited_id(
         self, ids: tuple[int, ...], size: int
@@ -170,7 +171,7 @@ class MirroringTask:
     async def _fetch_and_store_galleryinfo(
         self, ids: tuple[int, ...], target_repository: SAGalleryinfoRepository
     ) -> None:
-        async for result in self._read_origin(ids):
+        for result in await self._read_origin(ids):
             await CreateGalleryinfoUseCase(target_repository).execute(result)
 
     async def _fetch_and_store_info(self, ids: tuple[int, ...]) -> None:
@@ -180,7 +181,7 @@ class MirroringTask:
             await CreateInfoUseCase(self.mongodb).execute(Info.from_galleryinfo(result))
 
     async def _integrity_check(self, ids: tuple[int, ...]) -> None:
-        async for remote_result in self._read_origin(ids):
+        for remote_result in await self._read_origin(ids):
             try:
                 local_result = await GetGalleryinfoUseCase(self.sqlalchemy).execute(
                     remote_result.id
@@ -200,15 +201,15 @@ class MirroringTask:
             updated = replace(
                 local_result, nhentaigalleryid=remote_result.nhentaigalleryid
             )
-            diff = DeepDiff(
+            # Skip quadratic matching of added and removed files when testing equality.
+            if updated != remote_result and await to_thread(
+                DeepDiff,
                 updated.to_dict(),
                 remote_result.to_dict(),
                 ignore_order=True,
-            )
-            if diff:
-                logger.warning(
-                    f"Integrity check failed for ID {remote_result.id}: {diff}"
-                )
+                cutoff_intersection_for_pairs=0,
+            ):
+                logger.warning(f"Integrity check failed for ID {remote_result.id}")
                 # Keep the difference visible for the next check if a write fails.
                 info = Info.from_galleryinfo(remote_result)
                 if info != Info.from_galleryinfo(local_result):
@@ -219,7 +220,9 @@ class MirroringTask:
                     local_result, updated
                 )
 
-    async def _check_galleries(self, ids: tuple[int, ...]) -> None:
+    async def _check_galleries(
+        self, ids: tuple[int, ...], *, presence_only: bool = False
+    ) -> None:
         if not ids:
             return
         self.status.is_checking_integrity = True
@@ -227,7 +230,8 @@ class MirroringTask:
         self.deletions.pending_ids.difference_update(ids)
         before = self.deletions.deleted_ids.copy()
         try:
-            await self._process_in_jobs(ids, self._integrity_check, is_remote=False)
+            process = self._read_origin if presence_only else self._integrity_check
+            await self._process_in_jobs(ids, process, is_remote=False)
             if before != self.deletions.deleted_ids:
                 self.status.last_mirrored_at = now()
             logger.info(
@@ -311,12 +315,13 @@ class MirroringTask:
 
             if self.integrity_check_enabled:
                 deleted = self.deletions.deleted_ids
-                checked = (
-                    (stored - listed - deleted)
-                    | (deleted & listed)
-                    | (self._retry_ids & stored)
-                )
-                await self._check_galleries(tuple(checked))
+                # Unlisted URLs can serve another gallery. A presence check
+                # must never replace an existing record with the response body.
+                unlisted = stored - listed - deleted
+                await self._check_galleries(tuple(unlisted), presence_only=True)
+                refresh = (deleted & listed) | (self._retry_ids & stored & listed)
+                await self._check_galleries(tuple(refresh))
+                checked = unlisted | refresh
 
         # Reconcile writes interrupted between PostgreSQL and MongoDB.
         active = set(

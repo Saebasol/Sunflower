@@ -1031,3 +1031,62 @@ async def test_mixed_new_gallery_batch_retries_only_unavailable_items(
     mirroring_task.sqlalchemy.add_galleryinfo.assert_awaited_with(second)
     assert mirroring_task.sqlalchemy.add_galleryinfo.await_count == 2
     assert not mirroring_task.deletions.pending_ids
+
+
+@pytest.mark.asyncio
+async def test_unlisted_gallery_probe_does_not_refresh_metadata(
+    mirroring_task: MirroringTask, sample_galleryinfo: Galleryinfo
+):
+    mirroring_task.hitomi_la.get_all_galleryinfo_ids.return_value = [2, 3]
+    mirroring_task.hitomi_la.get_galleryinfo = AsyncMock(
+        side_effect=[None, replace(sample_galleryinfo, id=2), None]
+    )
+
+    await mirroring_task.perform_mirroring()
+    assert mirroring_task.deletions.pending_ids == {1}
+    await mirroring_task.perform_mirroring()
+    assert not mirroring_task.deletions.pending_ids
+    await mirroring_task.perform_mirroring()
+
+    assert mirroring_task.deletions.pending_ids == {1}
+    mirroring_task.sqlalchemy.get_galleryinfo.assert_not_called()
+    mirroring_task.sqlalchemy.update_galleryinfo.assert_not_called()
+    mirroring_task.mongodb.update_info.assert_not_called()
+    mirroring_task.mongodb.delete_info.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_reordered_files_do_not_trigger_metadata_updates(
+    mirroring_task: MirroringTask, sample_galleryinfo: Galleryinfo
+):
+    first = sample_galleryinfo.files[0]
+    second = replace(first, name="002.jpg")
+    stored = replace(sample_galleryinfo, files=[first, second])
+    remote = replace(stored, files=[second, first])
+    mirroring_task.hitomi_la.get_galleryinfo = AsyncMock(return_value=remote)
+    mirroring_task.sqlalchemy.get_galleryinfo = AsyncMock(return_value=stored)
+
+    await mirroring_task._integrity_check((stored.id,))
+
+    mirroring_task.sqlalchemy.update_galleryinfo.assert_not_called()
+    mirroring_task.mongodb.update_info.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_changed_files_still_refresh_gallery_metadata(
+    mirroring_task: MirroringTask, sample_galleryinfo: Galleryinfo
+):
+    first = sample_galleryinfo.files[0]
+    second = replace(first, name="002.jpg")
+    stored = replace(sample_galleryinfo, files=[first, second])
+    remote = replace(stored, files=[first, replace(second, width=800)])
+    mirroring_task.hitomi_la.get_galleryinfo = AsyncMock(return_value=remote)
+    mirroring_task.sqlalchemy.get_galleryinfo = AsyncMock(return_value=stored)
+    mirroring_task.sqlalchemy.update_galleryinfo = AsyncMock()
+
+    await mirroring_task._integrity_check((stored.id,))
+
+    mirroring_task.sqlalchemy.update_galleryinfo.assert_awaited_once_with(
+        stored, remote
+    )
+    mirroring_task.mongodb.update_info.assert_not_called()
