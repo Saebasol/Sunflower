@@ -1,6 +1,6 @@
 import math
 from asyncio import Lock, as_completed, sleep
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from time import tzname
 from typing import Any, Callable, Coroutine, Generator
@@ -9,13 +9,15 @@ from deepdiff import DeepDiff
 from sanic.log import logger
 from yggdrasil.application.usecases.create.galleryinfo import CreateGalleryinfoUseCase
 from yggdrasil.application.usecases.create.info import CreateInfoUseCase
-from yggdrasil.application.usecases.delete.galleryinfo import DeleteGalleryinfoUseCase
-from yggdrasil.application.usecases.delete.info import DeleteInfoUseCase
 from yggdrasil.application.usecases.get.galleryinfo import (
     GetAllGalleryinfoIdsUseCase,
+    GetAllGalleryinfoIdsWithoutDeletedUseCase,
     GetGalleryinfoUseCase,
+    GetGalleryinfoWithoutDeletedUseCase,
 )
 from yggdrasil.application.usecases.get.info import GetAllInfoIdsUseCase
+from yggdrasil.application.usecases.update.galleryinfo import UpdateGalleryinfoUseCase
+from yggdrasil.application.usecases.update.info import UpdateInfoUseCase
 from yggdrasil.domain.entities.galleryinfo import Galleryinfo
 from yggdrasil.domain.entities.info import Info
 from yggdrasil.domain.exceptions import GalleryinfoNotFound
@@ -102,7 +104,8 @@ class MirroringTask:
 
     async def _get_differences(
         self,
-        source_usecase: GetAllGalleryinfoIdsUseCase,
+        source_usecase: GetAllGalleryinfoIdsUseCase
+        | GetAllGalleryinfoIdsWithoutDeletedUseCase,
         target_usecase: GetAllGalleryinfoIdsUseCase | GetAllInfoIdsUseCase,
     ) -> tuple[int, ...]:
         source_ids = await source_usecase.execute()
@@ -168,11 +171,20 @@ class MirroringTask:
             remote_result = await result
             if remote_result is None:
                 continue
-            local_result = await GetGalleryinfoUseCase(self.sqlalchemy).execute(
-                remote_result.id
+            try:
+                local_result = await GetGalleryinfoWithoutDeletedUseCase(
+                    self.sqlalchemy
+                ).execute(remote_result.id)
+            except GalleryinfoNotFound:
+                continue
+            if local_result == remote_result:
+                continue
+            # A newly linked external ID is an expected change during a refresh.
+            updated = replace(
+                local_result, nhentaigalleryid=remote_result.nhentaigalleryid
             )
             diff = DeepDiff(
-                local_result.to_dict(),
+                updated.to_dict(),
                 remote_result.to_dict(),
                 ignore_order=True,
             )
@@ -180,13 +192,14 @@ class MirroringTask:
                 logger.warning(
                     f"Integrity check failed for ID {remote_result.id}: {diff}"
                 )
-                await DeleteGalleryinfoUseCase(self.sqlalchemy).execute(
-                    remote_result.id
-                )
-                await DeleteInfoUseCase(self.mongodb).execute(remote_result.id)
-                await CreateGalleryinfoUseCase(self.sqlalchemy).execute(remote_result)
-                await CreateInfoUseCase(self.mongodb).execute(
-                    Info.from_galleryinfo(remote_result)
+                # Keep the difference visible for the next check if a write fails.
+                info = Info.from_galleryinfo(remote_result)
+                if info != Info.from_galleryinfo(local_result):
+                    await UpdateInfoUseCase(self.mongodb).execute(info)
+                updated = remote_result
+            if updated != local_result:
+                await UpdateGalleryinfoUseCase(self.sqlalchemy).execute(
+                    local_result, updated
                 )
 
     async def perform_integrity_check(self, ids: tuple[int, ...]) -> None:
@@ -264,7 +277,7 @@ class MirroringTask:
             self.status.is_mirroring_galleryinfo = False
 
         local_differences = await self._get_differences(
-            GetAllGalleryinfoIdsUseCase(self.sqlalchemy),
+            GetAllGalleryinfoIdsWithoutDeletedUseCase(self.sqlalchemy),
             GetAllInfoIdsUseCase(self.mongodb),
         )
 

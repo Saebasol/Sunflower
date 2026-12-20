@@ -3,6 +3,7 @@ import pytest_asyncio
 from sanic import Sanic
 from yggdrasil.domain.entities.galleryinfo import Galleryinfo
 from yggdrasil.domain.entities.info import Info
+from yggdrasil.infrastructure.sqlalchemy.base import Base
 
 from sunflower.infrastructure.sanic.app import Sunflower
 from sunflower.infrastructure.sanic.bootstrap import create_app
@@ -41,16 +42,20 @@ async def asgi_client(
         await sunflower._startup()
         await sunflower._server_event("init", "before")
         await sunflower._server_event("init", "after")
-        # Add sample data to the repositories
-        await sunflower.ctx.sa_galleryinfo_repository.add_galleryinfo(
-            sample_galleryinfo
-        )
-        await sunflower.ctx.mongodb_repository.add_info(sample_info)
-        yield client
-        # Clean up the sample data from the repositories
-        await sunflower.ctx.sa_galleryinfo_repository.delete_galleryinfo(
-            sample_galleryinfo.id
-        )
-        await sunflower.ctx.mongodb_repository.delete_info(sample_info.id)
-        await sunflower._server_event("shutdown", "before")
-        await sunflower._server_event("shutdown", "after")
+        try:
+            await sunflower.ctx.sa_galleryinfo_repository.add_galleryinfo(
+                sample_galleryinfo
+            )
+            await sunflower.ctx.mongodb_repository.add_info(sample_info)
+            yield client
+        finally:
+            # A logical deletion keeps the gallery ID in the test database.
+            try:
+                async with sunflower.ctx.sa.engine.begin() as conn:
+                    await conn.run_sync(Base.metadata.drop_all)
+            finally:
+                try:
+                    await sunflower.ctx.mongodb.collection.drop()
+                finally:
+                    await sunflower._server_event("shutdown", "before")
+                    await sunflower._server_event("shutdown", "after")

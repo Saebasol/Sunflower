@@ -1,4 +1,5 @@
 # pyright: reportPrivateUsage=false
+from dataclasses import replace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -236,7 +237,7 @@ async def test_integrity_check_success(
     ids = (1, 2, 3)
 
     with patch(
-        "sunflower.application.tasks.mirroring.GetGalleryinfoUseCase"
+        "sunflower.application.tasks.mirroring.GetGalleryinfoWithoutDeletedUseCase"
     ) as mock_get_usecase:
         with patch("sunflower.application.tasks.mirroring.DeepDiff", return_value={}):
             mock_get_instance = AsyncMock()
@@ -265,72 +266,49 @@ async def test_integrity_check_with_differences(
     mirroring_task: MirroringTask,
     sample_galleryinfo: Galleryinfo,
 ):
-    ids = (1,)
+    updated = replace(sample_galleryinfo, title="Updated", nhentaigalleryid=467613)
+    mirroring_task.hitomi_la.get_galleryinfo = AsyncMock(return_value=updated)
+    mirroring_task.sqlalchemy.get_galleryinfo_without_deleted = AsyncMock(
+        return_value=sample_galleryinfo
+    )
+    mirroring_task.sqlalchemy.update_galleryinfo = AsyncMock()
+    mirroring_task.mongodb.update_info = AsyncMock()
 
-    with patch(
-        "sunflower.application.tasks.mirroring.GetGalleryinfoUseCase"
-    ) as mock_get_usecase:
-        with patch(
-            "sunflower.application.tasks.mirroring.DeepDiff",
-            return_value={
-                "values_changed": {
-                    "root['title']": {"old_value": "old", "new_value": "new"}
-                }
-            },
-        ):
-            with patch(
-                "sunflower.application.tasks.mirroring.DeleteGalleryinfoUseCase"
-            ) as mock_delete_gallery:
-                with patch(
-                    "sunflower.application.tasks.mirroring.DeleteInfoUseCase"
-                ) as mock_delete_info:
-                    with patch(
-                        "sunflower.application.tasks.mirroring.CreateGalleryinfoUseCase"
-                    ) as mock_create_gallery:
-                        with patch(
-                            "sunflower.application.tasks.mirroring.CreateInfoUseCase"
-                        ) as mock_create_info:
-                            with patch.object(Info, "from_galleryinfo"):
-                                mock_get_instance = AsyncMock()
-                                mock_get_instance.execute.return_value = (
-                                    sample_galleryinfo
-                                )
-                                mock_get_usecase.return_value = mock_get_instance
+    await mirroring_task._integrity_check((sample_galleryinfo.id,))
 
-                                mock_delete_gallery_instance = AsyncMock()
-                                mock_delete_gallery.return_value = (
-                                    mock_delete_gallery_instance
-                                )
+    mock_logger.warning.assert_called_once()
+    mirroring_task.sqlalchemy.update_galleryinfo.assert_awaited_once_with(
+        sample_galleryinfo, updated
+    )
+    mirroring_task.mongodb.update_info.assert_awaited_once_with(
+        Info.from_galleryinfo(updated)
+    )
 
-                                mock_delete_info_instance = AsyncMock()
-                                mock_delete_info.return_value = (
-                                    mock_delete_info_instance
-                                )
 
-                                mock_create_gallery_instance = AsyncMock()
-                                mock_create_gallery.return_value = (
-                                    mock_create_gallery_instance
-                                )
+@pytest.mark.asyncio
+@patch("sunflower.application.tasks.mirroring.logger")
+async def test_integrity_check_only_nhentaigalleryid_changed(
+    mock_logger: MagicMock,
+    mirroring_task: MirroringTask,
+    sample_galleryinfo: Galleryinfo,
+):
+    updated = replace(sample_galleryinfo, nhentaigalleryid=467613)
+    mirroring_task.hitomi_la.get_galleryinfo = AsyncMock(return_value=updated)
+    mirroring_task.sqlalchemy.get_galleryinfo_without_deleted = AsyncMock(
+        return_value=sample_galleryinfo
+    )
+    mirroring_task.sqlalchemy.update_galleryinfo = AsyncMock()
+    mirroring_task.mongodb.update_info = AsyncMock()
 
-                                mock_create_info_instance = AsyncMock()
-                                mock_create_info.return_value = (
-                                    mock_create_info_instance
-                                )
+    await mirroring_task._integrity_check((sample_galleryinfo.id,))
 
-                                # Mock _preprocess to handle the remote call
-                                with patch.object(
-                                    mirroring_task,
-                                    "_preprocess",
-                                    return_value=sample_galleryinfo,
-                                ):
-                                    await mirroring_task._integrity_check(ids)
-
-                                    # Should log warning and perform delete/create operations
-                                    mock_logger.warning.assert_called()
-                                    mock_delete_gallery_instance.execute.assert_called_once()
-                                    mock_delete_info_instance.execute.assert_called_once()
-                                    mock_create_gallery_instance.execute.assert_called_once()
-                                    mock_create_info_instance.execute.assert_called_once()
+    mock_logger.warning.assert_not_called()
+    mirroring_task.sqlalchemy.update_galleryinfo.assert_awaited_once_with(
+        sample_galleryinfo, updated
+    )
+    mirroring_task.mongodb.update_info.assert_not_awaited()
+    mirroring_task.sqlalchemy.delete_galleryinfo.assert_not_called()
+    mirroring_task.mongodb.delete_info.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -904,7 +882,7 @@ async def test_integrity_check_safety_function_none_handling(
     preprocess_results = [None, sample_galleryinfo, None]
 
     with patch(
-        "sunflower.application.tasks.mirroring.GetGalleryinfoUseCase"
+        "sunflower.application.tasks.mirroring.GetGalleryinfoWithoutDeletedUseCase"
     ) as mock_get_usecase:
         mock_get_instance = AsyncMock()
         mock_get_instance.execute.return_value = sample_galleryinfo
