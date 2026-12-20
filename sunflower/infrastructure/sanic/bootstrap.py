@@ -14,6 +14,9 @@ from yggdrasil.infrastructure.sqlalchemy.repositories.artist import SAArtistRepo
 from yggdrasil.infrastructure.sqlalchemy.repositories.character import (
     SACharacterRepository,
 )
+from yggdrasil.infrastructure.sqlalchemy.repositories.deletion import (
+    SADeletionRepository,
+)
 from yggdrasil.infrastructure.sqlalchemy.repositories.galleryinfo import (
     SAGalleryinfoRepository,
 )
@@ -104,6 +107,8 @@ async def startup(sunflower: Sunflower, loop: AbstractEventLoop) -> None:
         sunflower.ctx.sa_galleryinfo_repository,
         sunflower.ctx.mongodb_repository,
         sunflower.config.RUN_AS_ONCE,
+        deletion_repository=SADeletionRepository(sunflower.ctx.sa),
+        integrity_check_enabled=not sunflower.config.DISABLE_INTEGRITY_CHECK,
     )
     sunflower.ctx.mirroring_task.REMOTE_CONCURRENT_SIZE = (
         sunflower.config.MIRRORING_REMOTE_CONCURRENT_SIZE

@@ -6,7 +6,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from yggdrasil.domain.entities.galleryinfo import Galleryinfo
 from yggdrasil.domain.entities.info import Info
-from yggdrasil.domain.exceptions import GalleryinfoNotFound
+from yggdrasil.domain.exceptions import SourceUnavailable
 
 from sunflower.application.tasks.mirroring import (
     MirroringStatus,
@@ -18,18 +18,31 @@ from sunflower.application.tasks.mirroring import (
 @pytest.fixture
 def mock_hitomi_la_repo():
     repo = MagicMock()
+    repo.get_all_galleryinfo_ids = AsyncMock(return_value=[1, 2, 3])
     repo.hitomi_la.index_files = ["file1.js", "file2.js"]
     return repo
 
 
 @pytest.fixture
 def mock_sqlalchemy_repo():
-    return MagicMock()
+    repo = MagicMock()
+    repo.get_all_galleryinfo_ids = AsyncMock(return_value=[1, 2, 3])
+    repo.get_all_galleryinfo_ids_without_deleted = AsyncMock(return_value=[1, 2, 3])
+    return repo
 
 
 @pytest.fixture
 def mock_mongodb_repo():
-    return MagicMock()
+    repo = MagicMock()
+    repo.get_all_info_ids = AsyncMock(return_value=[1, 2, 3])
+    return repo
+
+
+@pytest.fixture
+def mock_deletion_repo():
+    repo = AsyncMock()
+    repo.get_deleted_galleryinfo_ids.return_value = []
+    return repo
 
 
 @pytest.fixture
@@ -53,13 +66,15 @@ def mirroring_task(
     mock_hitomi_la_repo: MagicMock,
     mock_sqlalchemy_repo: MagicMock,
     mock_mongodb_repo: MagicMock,
+    mock_deletion_repo: AsyncMock,
     status_dict: dict[str, Any],
 ):
     return MirroringTask(
         mock_hitomi_la_repo,
         mock_sqlalchemy_repo,
         mock_mongodb_repo,
-        run_as_once=True,  # Pass run_as_once as a keyword argument
+        run_as_once=True,
+        deletion_repository=mock_deletion_repo,
     )
 
 
@@ -95,7 +110,7 @@ def test_mirroring_task_init(
 ):
     assert mirroring_task.hitomi_la == mock_hitomi_la_repo
     assert mirroring_task.status.index_files == ["file1.js", "file2.js"]
-    assert mirroring_task.skip_ids == set()
+    assert mirroring_task.deletions.pending_ids == set()
     assert mirroring_task.REMOTE_CONCURRENT_SIZE == 50
     assert mirroring_task.LOCAL_CONCURRENT_SIZE == 25
     assert mirroring_task.INTEGRITY_PARTIAL_CHECK_RANGE_SIZE == 100
@@ -115,17 +130,13 @@ async def test_preprocess(
 
 
 @pytest.mark.asyncio
-async def test_get_differences(mirroring_task: MirroringTask):
-    mock_source_usecase = AsyncMock()
-    mock_target_usecase = AsyncMock()
+async def test_begin_check_resets_pending_for_listed_galleries(
+    mirroring_task: MirroringTask,
+):
+    mirroring_task.deletions.pending_ids.update({1, 4})
 
-    mock_source_usecase.execute.return_value = [1, 2, 3, 4, 5]
-    mock_target_usecase.execute.return_value = [3, 4, 5, 6, 7]
-
-    differences = await mirroring_task._get_differences(
-        mock_source_usecase, mock_target_usecase
-    )
-    assert set(differences) == {1, 2}
+    assert await mirroring_task._begin_check() == {1, 2, 3}
+    assert mirroring_task.deletions.pending_ids == {4}
 
 
 def test_get_splited_id(mirroring_task: MirroringTask):
@@ -237,7 +248,7 @@ async def test_integrity_check_success(
     ids = (1, 2, 3)
 
     with patch(
-        "sunflower.application.tasks.mirroring.GetGalleryinfoWithoutDeletedUseCase"
+        "sunflower.application.tasks.mirroring.GetGalleryinfoUseCase"
     ) as mock_get_usecase:
         with patch("sunflower.application.tasks.mirroring.DeepDiff", return_value={}):
             mock_get_instance = AsyncMock()
@@ -268,7 +279,7 @@ async def test_integrity_check_with_differences(
 ):
     updated = replace(sample_galleryinfo, title="Updated", nhentaigalleryid=467613)
     mirroring_task.hitomi_la.get_galleryinfo = AsyncMock(return_value=updated)
-    mirroring_task.sqlalchemy.get_galleryinfo_without_deleted = AsyncMock(
+    mirroring_task.sqlalchemy.get_galleryinfo = AsyncMock(
         return_value=sample_galleryinfo
     )
     mirroring_task.sqlalchemy.update_galleryinfo = AsyncMock()
@@ -294,7 +305,7 @@ async def test_integrity_check_only_nhentaigalleryid_changed(
 ):
     updated = replace(sample_galleryinfo, nhentaigalleryid=467613)
     mirroring_task.hitomi_la.get_galleryinfo = AsyncMock(return_value=updated)
-    mirroring_task.sqlalchemy.get_galleryinfo_without_deleted = AsyncMock(
+    mirroring_task.sqlalchemy.get_galleryinfo = AsyncMock(
         return_value=sample_galleryinfo
     )
     mirroring_task.sqlalchemy.update_galleryinfo = AsyncMock()
@@ -312,69 +323,47 @@ async def test_integrity_check_only_nhentaigalleryid_changed(
 
 
 @pytest.mark.asyncio
-@patch("sunflower.application.tasks.mirroring.logger")
-async def test_integrity_check_galleryinfo_not_found(
-    mock_logger: MagicMock, mirroring_task: MirroringTask
-):
-    ids = (1,)
+async def test_listed_gallery_not_found(mirroring_task: MirroringTask):
+    mirroring_task.hitomi_la.get_galleryinfo = AsyncMock(return_value=None)
 
-    # Mock _preprocess to throw GalleryinfoNotFound
-    with patch.object(
-        mirroring_task, "_preprocess", side_effect=GalleryinfoNotFound("Not found")
-    ):
-        await mirroring_task._integrity_check(ids)
+    await mirroring_task.perform_integrity_check((1,))
+    await mirroring_task.perform_integrity_check((1,))
 
-        # Should add ID to skip_ids and log warning
-        assert 1 in mirroring_task.skip_ids
-        mock_logger.warning.assert_called()
+    assert not mirroring_task.deletions.pending_ids
+    assert not mirroring_task.deletions.deleted_ids
+    mirroring_task.sqlalchemy.delete_galleryinfo.assert_not_called()
 
 
 @pytest.mark.asyncio
 async def test_perform_mirroring_with_remote_differences(mirroring_task: MirroringTask):
-    remote_ids = (1, 2, 3)
+    mirroring_task.sqlalchemy.get_all_galleryinfo_ids.return_value = [1, 2]
+    with patch.object(mirroring_task, "_fetch_and_store_galleryinfo") as fetch:
+        await mirroring_task.perform_mirroring()
 
-    with patch.object(mirroring_task, "_get_differences") as mock_get_differences:
-        with patch.object(mirroring_task, "_process_in_jobs") as mock_process_in_jobs:
-            with patch(
-                "sunflower.application.tasks.mirroring.now", return_value="mocked_time"
-            ):
-                # First call returns remote differences, second call returns empty (no local differences)
-                mock_get_differences.side_effect = [remote_ids, ()]
-
-                await mirroring_task.perform_mirroring()
-
-                # Should call _process_in_jobs twice (once for galleryinfo, once for integrity check)
-                assert mock_process_in_jobs.call_count == 2
-                # Since there are no local differences but remote differences exist, last_mirrored_at should not be set
-                assert mirroring_task.status.last_mirrored_at == ""
+    fetch.assert_awaited_once_with((3,), mirroring_task.sqlalchemy)
 
 
 @pytest.mark.asyncio
 async def test_perform_mirroring_with_local_differences(mirroring_task: MirroringTask):
-    local_ids = (4, 5, 6)
+    mirroring_task.mongodb.get_all_info_ids.return_value = [1, 3]
+    with (
+        patch.object(mirroring_task, "_fetch_and_store_info") as store,
+        patch.object(mirroring_task, "_integrity_check") as check,
+    ):
+        await mirroring_task.perform_mirroring()
 
-    with patch.object(mirroring_task, "_get_differences") as mock_get_differences:
-        with patch.object(mirroring_task, "_process_in_jobs") as mock_process_in_jobs:
-            # First call returns empty (no remote differences), second call returns local differences
-            mock_get_differences.side_effect = [(), local_ids]
-
-            await mirroring_task.perform_mirroring()
-
-            # Should call _process_in_jobs twice (once for info conversion, once for integrity check)
-            assert mock_process_in_jobs.call_count == 2
+    store.assert_awaited_once_with((2,))
+    check.assert_awaited_once_with((2,))
+    assert mirroring_task.status.last_mirrored_at
 
 
 @pytest.mark.asyncio
 async def test_perform_mirroring_no_differences(mirroring_task: MirroringTask):
-    with patch.object(mirroring_task, "_get_differences") as mock_get_differences:
-        with patch.object(mirroring_task, "_process_in_jobs") as mock_process_in_jobs:
-            # Both calls return empty (no differences)
-            mock_get_differences.side_effect = [(), ()]
+    with patch.object(mirroring_task, "_process_in_jobs") as process:
+        await mirroring_task.perform_mirroring()
 
-            await mirroring_task.perform_mirroring()
-
-            # Should only call _process_in_jobs once for integrity check
-            assert mock_process_in_jobs.call_count == 1
+    process.assert_not_awaited()
+    assert not mirroring_task.status.last_mirrored_at
 
 
 @pytest.mark.asyncio
@@ -418,6 +407,7 @@ async def test_start_mirroring_sleep_is_awaited(
         mirroring_task.sqlalchemy,
         mirroring_task.mongodb,
         run_as_once=False,
+        deletion_repository=AsyncMock(),
     )
 
     with patch(
@@ -484,31 +474,24 @@ async def test_start_partial_integrity_check_single_iteration(
 
 
 @pytest.mark.asyncio
-async def test_get_differences_empty_source(mirroring_task: MirroringTask):
-    mock_source_usecase = AsyncMock()
-    mock_target_usecase = AsyncMock()
+async def test_empty_index_cancels_confirmation(mirroring_task: MirroringTask):
+    mirroring_task.deletions.pending_ids.add(1)
+    mirroring_task.hitomi_la.get_all_galleryinfo_ids.return_value = []
 
-    mock_source_usecase.execute.return_value = []
-    mock_target_usecase.execute.return_value = [1, 2, 3]
+    await mirroring_task.perform_mirroring()
 
-    differences = await mirroring_task._get_differences(
-        mock_source_usecase, mock_target_usecase
-    )
-    assert differences == ()
+    assert not mirroring_task.deletions.pending_ids
+    mirroring_task.hitomi_la.get_galleryinfo.assert_not_called()
+    mirroring_task.mongodb.delete_info.assert_not_called()
 
 
 @pytest.mark.asyncio
-async def test_get_differences_empty_target(mirroring_task: MirroringTask):
-    mock_source_usecase = AsyncMock()
-    mock_target_usecase = AsyncMock()
+async def test_mirroring_with_empty_target(mirroring_task: MirroringTask):
+    mirroring_task.sqlalchemy.get_all_galleryinfo_ids.return_value = []
+    with patch.object(mirroring_task, "_fetch_and_store_galleryinfo") as fetch:
+        await mirroring_task.perform_mirroring()
 
-    mock_source_usecase.execute.return_value = [1, 2, 3]
-    mock_target_usecase.execute.return_value = []
-
-    differences = await mirroring_task._get_differences(
-        mock_source_usecase, mock_target_usecase
-    )
-    assert set(differences) == {1, 2, 3}
+    assert set(fetch.await_args.args[0]) == {1, 2, 3}
 
 
 @pytest.mark.asyncio
@@ -527,21 +510,13 @@ async def test_process_in_jobs_empty_ids(mirroring_task: MirroringTask):
 
 
 @pytest.mark.asyncio
-@patch("sunflower.application.tasks.mirroring.logger")
-async def test_integrity_check_with_exception_in_preprocess(
-    mock_logger: MagicMock, mirroring_task: MirroringTask
-):
-    ids = (1, 2)
+async def test_duplicate_id_cannot_confirm_deletion(mirroring_task: MirroringTask):
+    mirroring_task.hitomi_la.get_galleryinfo = AsyncMock(return_value=None)
+    await mirroring_task.perform_integrity_check((4, 4))
 
-    # Mock _preprocess to throw GalleryinfoNotFound for all IDs
-    with patch.object(
-        mirroring_task, "_preprocess", side_effect=GalleryinfoNotFound("Not found")
-    ):
-        await mirroring_task._integrity_check(ids)
-
-        # Both IDs should be added to skip_ids
-        assert mirroring_task.skip_ids == {1, 2}
-        assert mock_logger.warning.call_count == 2
+    assert mirroring_task.deletions.pending_ids == {4}
+    assert not mirroring_task.deletions.deleted_ids
+    mirroring_task.hitomi_la.get_galleryinfo.assert_awaited_once_with(4)
 
 
 @pytest.mark.asyncio
@@ -570,67 +545,49 @@ async def test_start_mirroring_with_integrity_checking_flag(
 async def test_start_partial_integrity_check_with_mirroring_flags(
     mirroring_task: MirroringTask,
 ):
-    # Set mirroring flags to True
     mirroring_task.status.is_mirroring_galleryinfo = True
     mirroring_task.status.is_converting_to_info = True
 
-    with patch.object(mirroring_task, "_process_in_jobs") as mock_process_in_jobs:
-        with patch(
-            "sunflower.application.tasks.mirroring.sleep",
-            side_effect=[None, Exception("Break loop")],
-        ):
-            try:
-                # start_partial_integrity_check should not run integrity logic while mirroring flags are set
-                # Patch GetAllInfoIdsUseCase used by perform_partial_integrity_check
-                with patch(
-                    "sunflower.application.tasks.mirroring.GetAllInfoIdsUseCase"
-                ) as mock_info_usecase:
+    with (
+        patch.object(mirroring_task, "_process_in_jobs") as process,
+        patch("sunflower.application.tasks.mirroring.sleep"),
+    ):
+        await mirroring_task.start_partial_integrity_check(1.0)
 
-                    async def mock_awaitable():
-                        return [1, 2, 3]
-
-                    mock_info_usecase.return_value = mock_awaitable()
-                    await mirroring_task.start_partial_integrity_check(0.1)
-            except Exception as e:
-                if str(e) != "Break loop":
-                    raise
-
-            # _process_in_jobs should not be called when mirroring is active
-            mock_process_in_jobs.assert_not_called()
+    process.assert_not_awaited()
 
 
 @pytest.mark.asyncio
-async def test_start_partial_integrity_check_with_exception_clears_skip_ids(
-    mirroring_task: MirroringTask,
-):
-    # Add some items to skip_ids
-    mirroring_task.skip_ids.add(1)
-    mirroring_task.skip_ids.add(2)
+async def test_unavailable_index_cancels_confirmation(mirroring_task: MirroringTask):
+    mirroring_task.hitomi_la.get_galleryinfo = AsyncMock(return_value=None)
+    mirroring_task.hitomi_la.get_all_galleryinfo_ids.side_effect = [
+        [2, 3],
+        SourceUnavailable(),
+        [2, 3],
+    ]
 
-    with patch.object(
-        mirroring_task, "_process_in_jobs", side_effect=Exception("Test exception")
-    ):
-        with patch(
-            "sunflower.application.tasks.mirroring.GetAllInfoIdsUseCase"
-        ) as mock_usecase:
-            with patch(
-                "sunflower.application.tasks.mirroring.sleep",
-                side_effect=[None, Exception("Break loop")],
-            ):
-                # Mock the class to return an awaitable that returns the list
-                async def mock_awaitable():
-                    return [1, 2, 3]
+    await mirroring_task.perform_mirroring()
+    assert mirroring_task.deletions.pending_ids == {1}
+    await mirroring_task.perform_mirroring()
+    assert not mirroring_task.deletions.pending_ids
+    await mirroring_task.perform_mirroring()
 
-                mock_usecase.return_value = mock_awaitable()
+    assert mirroring_task.deletions.pending_ids == {1}
+    assert not mirroring_task.deletions.deleted_ids
+    mirroring_task.mongodb.delete_info.assert_not_called()
 
-                try:
-                    await mirroring_task.start_partial_integrity_check(0.1)
-                except Exception as e:
-                    if str(e) != "Break loop":
-                        raise
 
-                # skip_ids should be cleared after exception
-                assert mirroring_task.skip_ids == set()
+@pytest.mark.asyncio
+async def test_unexpected_failure_reaches_task_manager(mirroring_task: MirroringTask):
+    mirroring_task.hitomi_la.get_galleryinfo = AsyncMock(
+        side_effect=RuntimeError("error")
+    )
+
+    with pytest.raises(RuntimeError, match="error"):
+        await mirroring_task.perform_integrity_check((1,))
+
+    assert not mirroring_task.status.is_checking_integrity
+    assert mirroring_task.status.total_items == 0
 
 
 @pytest.mark.asyncio
@@ -650,23 +607,18 @@ async def test_preprocess_edge_case_comment(
 
 @pytest.mark.asyncio
 async def test_perform_mirroring_with_both_differences(mirroring_task: MirroringTask):
-    remote_ids = (1, 2, 3)
-    local_ids = (4, 5, 6)
+    mirroring_task.sqlalchemy.get_all_galleryinfo_ids.return_value = [1, 2]
+    mirroring_task.mongodb.get_all_info_ids.return_value = [1, 3]
+    with (
+        patch.object(mirroring_task, "_fetch_and_store_galleryinfo") as fetch,
+        patch.object(mirroring_task, "_fetch_and_store_info") as store,
+        patch.object(mirroring_task, "_integrity_check") as check,
+    ):
+        await mirroring_task.perform_mirroring()
 
-    with patch.object(mirroring_task, "_get_differences") as mock_get_differences:
-        with patch.object(mirroring_task, "_process_in_jobs") as mock_process_in_jobs:
-            with patch(
-                "sunflower.application.tasks.mirroring.now",
-                return_value="mocked_time",
-            ):
-                # First call returns remote differences, second call returns local differences
-                mock_get_differences.side_effect = [remote_ids, local_ids]
-
-                await mirroring_task.perform_mirroring()
-
-                # Should call _process_in_jobs three times (galleryinfo, info conversion, integrity check)
-                assert mock_process_in_jobs.call_count == 3
-                assert mirroring_task.status.last_mirrored_at == "mocked_time"
+    fetch.assert_awaited_once_with((3,), mirroring_task.sqlalchemy)
+    store.assert_awaited_once_with((2,))
+    check.assert_awaited_once_with((2,))
 
 
 @pytest.mark.asyncio
@@ -747,62 +699,22 @@ def test_get_splited_id_zero_size_error(mirroring_task: MirroringTask):
 
 
 @pytest.mark.asyncio
-async def test_perform_full_integrity_check_uses_all_ids_minus_skip(
+async def test_full_integrity_check_includes_hidden_galleries(
     mirroring_task: MirroringTask,
 ):
-    """perform_full_integrity_check should use all info ids excluding skip_ids"""
-    # Given
-    all_ids = [1, 2, 3, 4, 5]
-    mirroring_task.skip_ids = {2, 5}
+    mirroring_task.mongodb.get_all_info_ids.return_value = [2]
+    with patch.object(mirroring_task, "perform_integrity_check") as check:
+        await mirroring_task.perform_full_integrity_check()
 
-    with patch.object(
-        mirroring_task, "perform_integrity_check", new_callable=AsyncMock
-    ) as mock_perform_integrity:
-        # Mock GetAllInfoIdsUseCase constructor to return an awaitable (aligned with current implementation)
-        with patch(
-            "sunflower.application.tasks.mirroring.GetAllInfoIdsUseCase"
-        ) as mock_usecase:
-
-            async def mock_awaitable():
-                return all_ids
-
-            mock_usecase.return_value = mock_awaitable()
-
-            # When
-            await mirroring_task.perform_full_integrity_check()
-
-            # Then
-            assert mock_perform_integrity.await_count == 1
-            await_call = mock_perform_integrity.await_args
-            assert await_call is not None
-            called_ids = await_call.args[0]
-            assert set(called_ids) == {1, 3, 4}
+    check.assert_awaited_once_with((1, 2, 3))
 
 
 @pytest.mark.asyncio
-async def test_perform_full_integrity_check_with_no_ids(
-    mirroring_task: MirroringTask,
-):
-    """perform_full_integrity_check should pass empty tuple when no ids are returned"""
-    with patch.object(
-        mirroring_task, "perform_integrity_check", new_callable=AsyncMock
-    ) as mock_perform_integrity:
-        with patch(
-            "sunflower.application.tasks.mirroring.GetAllInfoIdsUseCase"
-        ) as mock_usecase:
+async def test_perform_full_integrity_check_with_no_ids(mirroring_task: MirroringTask):
+    mirroring_task.sqlalchemy.get_all_galleryinfo_ids.return_value = []
+    await mirroring_task.perform_full_integrity_check()
 
-            async def mock_awaitable():
-                return []
-
-            mock_usecase.return_value = mock_awaitable()
-
-            await mirroring_task.perform_full_integrity_check()
-
-            assert mock_perform_integrity.await_count == 1
-            await_call = mock_perform_integrity.await_args
-            assert await_call is not None
-            called_ids = await_call.args[0]
-            assert called_ids == ()
+    mirroring_task.hitomi_la.get_all_galleryinfo_ids.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -872,76 +784,73 @@ async def test_process_in_jobs_single_item(mirroring_task: MirroringTask):
 
 
 @pytest.mark.asyncio
-async def test_integrity_check_safety_function_none_handling(
+async def test_transient_failure_retried_on_next_mirror(
     mirroring_task: MirroringTask, sample_galleryinfo: Galleryinfo
 ):
-    """Test that integrity check properly handles None results from __safety"""
-    ids = (1, 2, 3)
+    gallery = replace(sample_galleryinfo, id=2)
+    mirroring_task.hitomi_la.get_galleryinfo = AsyncMock(
+        side_effect=[SourceUnavailable(), gallery]
+    )
+    mirroring_task.sqlalchemy.get_galleryinfo = AsyncMock(return_value=gallery)
 
-    # Mock _preprocess to return None for some IDs
-    preprocess_results = [None, sample_galleryinfo, None]
+    await mirroring_task.perform_integrity_check((2,))
+    await mirroring_task.perform_mirroring()
+    await mirroring_task.perform_mirroring()
 
-    with patch(
-        "sunflower.application.tasks.mirroring.GetGalleryinfoWithoutDeletedUseCase"
-    ) as mock_get_usecase:
-        mock_get_instance = AsyncMock()
-        mock_get_instance.execute.return_value = sample_galleryinfo
-        mock_get_usecase.return_value = mock_get_instance
-
-        async def mock_preprocess(execute_func, id):
-            if id == 2:
-                return sample_galleryinfo
-            else:
-                raise GalleryinfoNotFound("Not found")
-
-        with patch.object(mirroring_task, "_preprocess", side_effect=mock_preprocess):
-            await mirroring_task._integrity_check(ids)
-
-            # Only ID 2 should result in actual integrity check
-            # IDs 1 and 3 should be added to skip_ids
-            assert {1, 3}.issubset(mirroring_task.skip_ids)
+    assert mirroring_task.hitomi_la.get_galleryinfo.await_count == 2
+    mirroring_task.sqlalchemy.get_galleryinfo.assert_awaited_once_with(2)
+    assert not mirroring_task.deletions.pending_ids
 
 
 @pytest.mark.asyncio
-async def test_perform_mirroring_integrity_check_uses_local_differences(
+async def test_transient_failure_breaks_consecutive_absences(
     mirroring_task: MirroringTask,
 ):
-    """Test that mirror() uses local_differences for integrity check, not remote_differences"""
-    remote_ids = (1, 2, 3)
-    local_ids = (4, 5, 6)
+    mirroring_task.hitomi_la.get_all_galleryinfo_ids.return_value = [2, 3]
+    mirroring_task.hitomi_la.get_galleryinfo = AsyncMock(
+        side_effect=[None, SourceUnavailable(), None]
+    )
 
-    with patch.object(mirroring_task, "_get_differences") as mock_get_differences:
-        with patch.object(mirroring_task, "_process_in_jobs") as mock_process_in_jobs:
-            mock_get_differences.side_effect = [remote_ids, local_ids]
+    await mirroring_task.perform_mirroring()
+    assert mirroring_task.deletions.pending_ids == {1}
+    await mirroring_task.perform_mirroring()
+    assert not mirroring_task.deletions.pending_ids
+    await mirroring_task.perform_mirroring()
 
-            await mirroring_task.perform_mirroring()
-
-            # Check that the last call to _process_in_jobs uses local_ids for integrity check
-            assert mock_process_in_jobs.call_count == 3
-            last_call_args = mock_process_in_jobs.call_args_list[-1]
-            assert (
-                last_call_args[0][0] == local_ids
-            )  # First argument should be local_ids
+    assert mirroring_task.deletions.pending_ids == {1}
+    assert not mirroring_task.deletions.deleted_ids
+    mirroring_task.mongodb.delete_info.assert_not_called()
 
 
 @pytest.mark.asyncio
-async def test_perform_mirroring_integrity_check_with_empty_local_differences(
-    mirroring_task: MirroringTask,
+async def test_success_resets_pending_even_when_unlisted(
+    mirroring_task: MirroringTask, sample_galleryinfo: Galleryinfo
 ):
-    """Test integrity check when there are no local differences"""
-    remote_ids = (1, 2, 3)
-    local_ids = ()  # Empty
+    gallery = replace(sample_galleryinfo, id=1)
+    mirroring_task.sqlalchemy.get_galleryinfo = AsyncMock(return_value=gallery)
+    mirroring_task.hitomi_la.get_all_galleryinfo_ids.return_value = [2, 3]
+    mirroring_task.hitomi_la.get_galleryinfo = AsyncMock(
+        side_effect=[None, gallery, None]
+    )
 
-    with patch.object(mirroring_task, "_get_differences") as mock_get_differences:
-        with patch.object(mirroring_task, "_process_in_jobs") as mock_process_in_jobs:
-            mock_get_differences.side_effect = [remote_ids, local_ids]
+    await mirroring_task.perform_mirroring()
+    await mirroring_task.perform_mirroring()
+    assert not mirroring_task.deletions.pending_ids
+    await mirroring_task.perform_mirroring()
 
-            await mirroring_task.perform_mirroring()
+    assert mirroring_task.deletions.pending_ids == {1}
+    assert not mirroring_task.deletions.deleted_ids
 
-            # Should still call integrity check with empty local_ids
-            assert mock_process_in_jobs.call_count == 2
-            last_call_args = mock_process_in_jobs.call_args_list[-1]
-            assert last_call_args[0][0] == ()
+
+@pytest.mark.asyncio
+async def test_disabled_integrity_check(mirroring_task: MirroringTask):
+    mirroring_task.integrity_check_enabled = False
+    mirroring_task.hitomi_la.get_all_galleryinfo_ids.return_value = [2, 3]
+
+    await mirroring_task.perform_mirroring()
+
+    mirroring_task.hitomi_la.get_galleryinfo.assert_not_called()
+    assert not mirroring_task.deletions.pending_ids
 
 
 @pytest.mark.asyncio
@@ -1005,31 +914,14 @@ async def test_preprocess_preserves_galleryinfo_except_id(
 
 
 @pytest.mark.asyncio
-async def test_start_partial_integrity_check_skip_ids_filtering(
+async def test_partial_integrity_check_uses_recent_stored_ids(
     mirroring_task: MirroringTask,
 ):
-    """Test that skip_ids are properly filtered out from partial integrity check"""
-    all_ids = [1, 2, 3, 4, 5, 6]
-    mirroring_task.skip_ids = {2, 4}
+    mirroring_task.INTEGRITY_PARTIAL_CHECK_RANGE_SIZE = 2
+    with patch.object(mirroring_task, "perform_integrity_check") as check:
+        await mirroring_task.perform_partial_integrity_check()
 
-    with patch(
-        "sunflower.application.tasks.mirroring.GetAllInfoIdsUseCase"
-    ) as mock_usecase:
-        with patch.object(mirroring_task, "_process_in_jobs") as mock_process_in_jobs:
-            with patch(
-                "sunflower.application.tasks.mirroring.sleep",
-                side_effect=[None],
-            ):
-
-                async def mock_awaitable():
-                    return all_ids
-
-                mock_usecase.return_value = mock_awaitable()
-                await mirroring_task.start_partial_integrity_check(0.1)
-                if mock_process_in_jobs.call_count > 0:
-                    processed_ids = set(mock_process_in_jobs.call_args_list[0][0][0])
-                    expected_ids = {1, 3, 5, 6}
-                    assert processed_ids == expected_ids
+    check.assert_awaited_once_with((2, 3))
 
 
 def test_mirroring_status_serialization():
@@ -1052,63 +944,90 @@ def test_mirroring_status_serialization():
 async def test_perform_mirroring_status_flags_properly_managed(
     mirroring_task: MirroringTask,
 ):
-    """Test that status flags are properly set and unset during mirror operation"""
-    remote_ids = (1, 2, 3)
-    local_ids = (4, 5, 6)
+    mirroring_task.sqlalchemy.get_all_galleryinfo_ids.return_value = [1, 2]
+    mirroring_task.mongodb.get_all_info_ids.return_value = [1, 2]
+    status = mirroring_task.status
+    flags = []
 
-    # Track status flag changes
-    flag_changes = []
-
-    async def track_galleryinfo_process(batch, target_repo):
-        flag_changes.append(
-            ("galleryinfo_start", mirroring_task.status.is_mirroring_galleryinfo)
+    async def capture_status(*args):
+        flags.append(
+            (
+                status.is_mirroring_galleryinfo,
+                status.is_converting_to_info,
+                status.is_checking_integrity,
+            )
         )
 
-    async def track_info_process(batch):
-        flag_changes.append(("info_start", mirroring_task.status.is_converting_to_info))
+    with (
+        patch.object(
+            mirroring_task, "_fetch_and_store_galleryinfo", side_effect=capture_status
+        ),
+        patch.object(
+            mirroring_task, "_fetch_and_store_info", side_effect=capture_status
+        ),
+        patch.object(mirroring_task, "_integrity_check", side_effect=capture_status),
+    ):
+        await mirroring_task.perform_mirroring()
 
-    async def track_integrity_process(batch):
-        flag_changes.append(
-            ("integrity_start", mirroring_task.status.is_checking_integrity)
-        )
+    assert flags == [(True, False, False), (False, True, False), (False, False, True)]
+    assert not status.is_mirroring_galleryinfo
+    assert not status.is_converting_to_info
+    assert not status.is_checking_integrity
 
-    with patch.object(mirroring_task, "_get_differences") as mock_get_differences:
-        with patch.object(
-            mirroring_task,
-            "_fetch_and_store_galleryinfo",
-            side_effect=track_galleryinfo_process,
-        ):
-            with patch.object(
-                mirroring_task, "_fetch_and_store_info", side_effect=track_info_process
-            ):
-                with patch.object(
-                    mirroring_task,
-                    "_integrity_check",
-                    side_effect=track_integrity_process,
-                ):
-                    mock_get_differences.side_effect = [remote_ids, local_ids]
 
-                    await mirroring_task.perform_mirroring()
+@pytest.mark.asyncio
+async def test_aborted_batch_cancels_unprocessed_confirmations(
+    mirroring_task: MirroringTask,
+):
+    mirroring_task.hitomi_la.get_galleryinfo = AsyncMock(return_value=None)
+    await mirroring_task.perform_integrity_check((4,))
+    assert mirroring_task.deletions.pending_ids == {4}
 
-                    # After mirror completes, flags should be False
-                    assert mirroring_task.status.is_mirroring_galleryinfo is False
-                    assert mirroring_task.status.is_converting_to_info is False
+    mirroring_task.hitomi_la.get_galleryinfo.side_effect = [
+        RuntimeError("aborted"),
+        None,
+    ]
+    with pytest.raises(RuntimeError, match="aborted"):
+        await mirroring_task.perform_integrity_check((1, 4))
 
-                    # Check that flags were set during operations
-                    galleryinfo_flags = [
-                        change[1]
-                        for change in flag_changes
-                        if change[0] == "galleryinfo_start"
-                    ]
-                    info_flags = [
-                        change[1]
-                        for change in flag_changes
-                        if change[0] == "info_start"
-                    ]
+    assert not mirroring_task.deletions.pending_ids
+    mirroring_task.hitomi_la.get_galleryinfo.side_effect = None
+    await mirroring_task.perform_integrity_check((4,))
+    assert mirroring_task.deletions.pending_ids == {4}
+    assert not mirroring_task.deletions.deleted_ids
 
-                    if galleryinfo_flags:
-                        assert any(
-                            galleryinfo_flags
-                        )  # Should have been True at some point
-                    if info_flags:
-                        assert any(info_flags)  # Should have been True at some point
+
+@pytest.mark.asyncio
+async def test_partial_integrity_check_with_zero_range(mirroring_task: MirroringTask):
+    mirroring_task.INTEGRITY_PARTIAL_CHECK_RANGE_SIZE = 0
+
+    await mirroring_task.perform_partial_integrity_check()
+
+    mirroring_task.sqlalchemy.get_all_galleryinfo_ids.assert_not_awaited()
+    mirroring_task.hitomi_la.get_all_galleryinfo_ids.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_mixed_new_gallery_batch_retries_only_unavailable_items(
+    mirroring_task: MirroringTask, sample_galleryinfo: Galleryinfo
+):
+    first = replace(sample_galleryinfo, id=1)
+    second = replace(sample_galleryinfo, id=2)
+    mirroring_task.sqlalchemy.get_all_galleryinfo_ids.side_effect = [[3], [1, 3]]
+    mirroring_task.sqlalchemy.add_galleryinfo = AsyncMock()
+
+    async def read(id: int):
+        if id == first.id:
+            return first
+        raise SourceUnavailable()
+
+    mirroring_task.hitomi_la.get_galleryinfo = AsyncMock(side_effect=read)
+
+    await mirroring_task.perform_mirroring()
+    mirroring_task.sqlalchemy.add_galleryinfo.assert_awaited_once_with(first)
+    mirroring_task.hitomi_la.get_galleryinfo = AsyncMock(return_value=second)
+    await mirroring_task.perform_mirroring()
+    mirroring_task.hitomi_la.get_galleryinfo.assert_awaited_once_with(second.id)
+    mirroring_task.sqlalchemy.add_galleryinfo.assert_awaited_with(second)
+    assert mirroring_task.sqlalchemy.add_galleryinfo.await_count == 2
+    assert not mirroring_task.deletions.pending_ids

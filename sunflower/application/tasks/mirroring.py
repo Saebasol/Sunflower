@@ -1,5 +1,6 @@
 import math
-from asyncio import Lock, as_completed, sleep
+from asyncio import Lock, as_completed, gather, sleep
+from collections.abc import AsyncIterator
 from dataclasses import dataclass, replace
 from datetime import datetime
 from time import tzname
@@ -13,14 +14,14 @@ from yggdrasil.application.usecases.get.galleryinfo import (
     GetAllGalleryinfoIdsUseCase,
     GetAllGalleryinfoIdsWithoutDeletedUseCase,
     GetGalleryinfoUseCase,
-    GetGalleryinfoWithoutDeletedUseCase,
 )
 from yggdrasil.application.usecases.get.info import GetAllInfoIdsUseCase
 from yggdrasil.application.usecases.update.galleryinfo import UpdateGalleryinfoUseCase
 from yggdrasil.application.usecases.update.info import UpdateInfoUseCase
 from yggdrasil.domain.entities.galleryinfo import Galleryinfo
 from yggdrasil.domain.entities.info import Info
-from yggdrasil.domain.exceptions import GalleryinfoNotFound
+from yggdrasil.domain.exceptions import GalleryinfoNotFound, SourceUnavailable
+from yggdrasil.domain.repositories.deletion import DeletionRepository
 from yggdrasil.domain.serializer import Serializer
 from yggdrasil.infrastructure.hitomila.repositories.galleryinfo import (
     HitomiLaGalleryinfoRepository,
@@ -31,6 +32,7 @@ from yggdrasil.infrastructure.sqlalchemy.repositories.galleryinfo import (
 )
 
 from sunflower import __version__
+from sunflower.application.tasks.deletion import GalleryDeletionTracker
 
 
 def now() -> str:
@@ -84,6 +86,9 @@ class MirroringTask:
         sqlalchemy_repo: SAGalleryinfoRepository,
         mongodb_repo: MongoDBInfoRepository,
         run_as_once: bool,
+        *,
+        deletion_repository: DeletionRepository,
+        integrity_check_enabled: bool = True,
     ) -> None:
         self.hitomi_la = hitomi_la_repo
         self.sqlalchemy = sqlalchemy_repo
@@ -92,7 +97,11 @@ class MirroringTask:
         self.status = MirroringStatus.default()
         self.status.index_files = hitomi_la_repo.hitomi_la.index_files
         self._task_lock = Lock()
-        self.skip_ids: set[int] = set()
+        self.deletions = GalleryDeletionTracker(
+            sqlalchemy_repo, deletion_repository, mongodb_repo
+        )
+        self._retry_ids: set[int] = set()
+        self.integrity_check_enabled = integrity_check_enabled
 
     # Edge case: 1783616 <=> 1669497
     async def _preprocess(
@@ -102,15 +111,37 @@ class MirroringTask:
         galleryinfo.id = id
         return galleryinfo
 
-    async def _get_differences(
-        self,
-        source_usecase: GetAllGalleryinfoIdsUseCase
-        | GetAllGalleryinfoIdsWithoutDeletedUseCase,
-        target_usecase: GetAllGalleryinfoIdsUseCase | GetAllInfoIdsUseCase,
-    ) -> tuple[int, ...]:
-        source_ids = await source_usecase.execute()
-        target_ids = await target_usecase.execute()
-        return tuple(set(source_ids) - set(target_ids))
+    async def _begin_check(self) -> set[int]:
+        try:
+            listed: set[int] = set(
+                await GetAllGalleryinfoIdsUseCase(self.hitomi_la).execute()
+            )
+        except SourceUnavailable:
+            listed = set()
+        await self.deletions.begin_check(listed)
+        if not listed:
+            logger.warning("Invalid source index. Retrying on the next check.")
+        return listed
+
+    async def _read_origin(self, ids: tuple[int, ...]) -> AsyncIterator[Galleryinfo]:
+        read = GetGalleryinfoUseCase(self.hitomi_la).execute
+        results = await gather(
+            *(self._preprocess(read, id) for id in ids), return_exceptions=True
+        )
+        for id, result in zip(ids, results, strict=True):
+            if isinstance(result, SourceUnavailable):
+                self.deletions.reset(id)
+                self._retry_ids.add(id)
+                logger.warning(f"Retrying gallery {id} on the next check.")
+                continue
+            self._retry_ids.discard(id)
+            if isinstance(result, GalleryinfoNotFound):
+                await self.deletions.missing(id)
+                continue
+            if isinstance(result, BaseException):
+                raise result
+            self.deletions.reset(id)
+            yield result
 
     def _get_splited_id(
         self, ids: tuple[int, ...], size: int
@@ -139,12 +170,7 @@ class MirroringTask:
     async def _fetch_and_store_galleryinfo(
         self, ids: tuple[int, ...], target_repository: SAGalleryinfoRepository
     ) -> None:
-        tasks = [
-            self._preprocess(GetGalleryinfoUseCase(self.hitomi_la).execute, id)
-            for id in ids
-        ]
-        async for result in as_completed(tasks):
-            result = await result
+        async for result in self._read_origin(ids):
             await CreateGalleryinfoUseCase(target_repository).execute(result)
 
     async def _fetch_and_store_info(self, ids: tuple[int, ...]) -> None:
@@ -154,28 +180,19 @@ class MirroringTask:
             await CreateInfoUseCase(self.mongodb).execute(Info.from_galleryinfo(result))
 
     async def _integrity_check(self, ids: tuple[int, ...]) -> None:
-        async def __safety(id: int) -> Galleryinfo | None:
+        async for remote_result in self._read_origin(ids):
             try:
-                return await self._preprocess(
-                    GetGalleryinfoUseCase(self.hitomi_la).execute, id
+                local_result = await GetGalleryinfoUseCase(self.sqlalchemy).execute(
+                    remote_result.id
                 )
             except GalleryinfoNotFound:
-                logger.warning(
-                    f"Galleryinfo with ID {id} not found remotely. Maybe deleted?"
-                    " I'll skip it and not check it next time."
-                )
-                self.skip_ids.add(id)
-
-        tasks = [__safety(id) for id in ids]
-        async for result in as_completed(tasks):
-            remote_result = await result
-            if remote_result is None:
                 continue
-            try:
-                local_result = await GetGalleryinfoWithoutDeletedUseCase(
-                    self.sqlalchemy
-                ).execute(remote_result.id)
-            except GalleryinfoNotFound:
+            if remote_result.id in self.deletions.deleted_ids:
+                if local_result != remote_result:
+                    await UpdateGalleryinfoUseCase(self.sqlalchemy).execute(
+                        local_result, remote_result
+                    )
+                await self.deletions.restore(remote_result)
                 continue
             if local_result == remote_result:
                 continue
@@ -202,35 +219,45 @@ class MirroringTask:
                     local_result, updated
                 )
 
+    async def _check_galleries(self, ids: tuple[int, ...]) -> None:
+        if not ids:
+            return
+        self.status.is_checking_integrity = True
+        # Only completed lookups may carry a pending result into the next check.
+        self.deletions.pending_ids.difference_update(ids)
+        before = self.deletions.deleted_ids.copy()
+        try:
+            await self._process_in_jobs(ids, self._integrity_check, is_remote=False)
+            if before != self.deletions.deleted_ids:
+                self.status.last_mirrored_at = now()
+            logger.info(
+                f"Gallery deletion check: {len(self.deletions.pending_ids)} pending, "
+                f"{len(self.deletions.deleted_ids)} confirmed"
+            )
+        finally:
+            self.status.is_checking_integrity = False
+            self.status.reset()
+
     async def perform_integrity_check(self, ids: tuple[int, ...]) -> None:
         async with self._task_lock:
             if (
-                not self.status.is_mirroring_galleryinfo
-                and not self.status.is_converting_to_info
+                self.status.is_mirroring_galleryinfo
+                or self.status.is_converting_to_info
             ):
-                self.status.is_checking_integrity = True
-                try:
-                    await self._process_in_jobs(
-                        ids,
-                        self._integrity_check,
-                        is_remote=False,
-                    )
-                except:
-                    self.skip_ids.clear()
-                finally:
-                    self.status.is_checking_integrity = False
-                    self.status.reset()
+                return
+            if ids and await self._begin_check():
+                await self._check_galleries(tuple(dict.fromkeys(ids)))
 
     async def perform_full_integrity_check(self) -> None:
-        all_info_ids = await GetAllInfoIdsUseCase(self.mongodb)
-        ids_to_check = set(all_info_ids) - set(self.skip_ids)
-        await self.perform_integrity_check(tuple(ids_to_check))
+        ids = await GetAllGalleryinfoIdsUseCase(self.sqlalchemy).execute()
+        await self.perform_integrity_check(tuple(ids))
 
     async def perform_partial_integrity_check(self) -> None:
-        all_info_ids = await GetAllInfoIdsUseCase(self.mongodb)
-        ids_to_check = set(all_info_ids) - set(self.skip_ids)
+        if self.INTEGRITY_PARTIAL_CHECK_RANGE_SIZE <= 0:
+            return
+        ids = await GetAllGalleryinfoIdsUseCase(self.sqlalchemy).execute()
         await self.perform_integrity_check(
-            tuple(ids_to_check)[: self.INTEGRITY_PARTIAL_CHECK_RANGE_SIZE]
+            tuple(ids[-self.INTEGRITY_PARTIAL_CHECK_RANGE_SIZE :])
         )
 
     async def start_partial_integrity_check(
@@ -262,36 +289,55 @@ class MirroringTask:
                 break
 
     async def perform_mirroring(self) -> None:
-        remote_differences = await self._get_differences(
-            GetAllGalleryinfoIdsUseCase(self.hitomi_la),
-            GetAllGalleryinfoIdsUseCase(self.sqlalchemy),
+        self.status.items_processed = 0
+        listed = await self._begin_check()
+        checked: set[int] = set()
+        if listed:
+            stored = set(await GetAllGalleryinfoIdsUseCase(self.sqlalchemy).execute())
+            self._retry_ids.intersection_update(stored)
+            new_ids = listed - stored
+            if new_ids:
+                self.status.is_mirroring_galleryinfo = True
+                try:
+                    await self._process_in_jobs(
+                        tuple(new_ids),
+                        lambda batch: self._fetch_and_store_galleryinfo(
+                            batch, self.sqlalchemy
+                        ),
+                        is_remote=True,
+                    )
+                finally:
+                    self.status.is_mirroring_galleryinfo = False
+
+            if self.integrity_check_enabled:
+                deleted = self.deletions.deleted_ids
+                checked = (
+                    (stored - listed - deleted)
+                    | (deleted & listed)
+                    | (self._retry_ids & stored)
+                )
+                await self._check_galleries(tuple(checked))
+
+        # Reconcile writes interrupted between PostgreSQL and MongoDB.
+        active = set(
+            await GetAllGalleryinfoIdsWithoutDeletedUseCase(self.sqlalchemy).execute()
         )
+        indexed = set(await GetAllInfoIdsUseCase(self.mongodb).execute())
+        for id in self.deletions.deleted_ids & indexed:
+            await self.deletions.hide(id)
 
-        if remote_differences:
-            self.status.is_mirroring_galleryinfo = True
-            await self._process_in_jobs(
-                remote_differences,
-                lambda batch: self._fetch_and_store_galleryinfo(batch, self.sqlalchemy),
-                is_remote=True,
-            )
-            self.status.is_mirroring_galleryinfo = False
-
-        local_differences = await self._get_differences(
-            GetAllGalleryinfoIdsWithoutDeletedUseCase(self.sqlalchemy),
-            GetAllInfoIdsUseCase(self.mongodb),
-        )
-
-        if local_differences:
+        missing = active - indexed
+        if missing:
             self.status.is_converting_to_info = True
-            await self._process_in_jobs(
-                local_differences, self._fetch_and_store_info, is_remote=False
-            )
-            self.status.is_converting_to_info = False
-            self.status.last_mirrored_at = now()
-
-        await self._process_in_jobs(
-            local_differences, self._integrity_check, is_remote=False
-        )
+            try:
+                await self._process_in_jobs(
+                    tuple(missing), self._fetch_and_store_info, is_remote=False
+                )
+                self.status.last_mirrored_at = now()
+            finally:
+                self.status.is_converting_to_info = False
+            if listed and self.integrity_check_enabled:
+                await self._check_galleries(tuple(missing - checked))
 
     async def start_mirroring(self, delay: float) -> None:
         logger.info(f"Starting mirroring task with delay: {delay}")
